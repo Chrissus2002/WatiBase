@@ -80,7 +80,21 @@ class WatiClient:
     
     def _request_with_retry(self, session, url, max_retries=3, retry_wait=60):
         for attempt in range(max_retries):
-            response = session.get(url)
+            # Wati sometimes drops a connection or answers 5xx mid-run; one such
+            # blip used to fail a whole reconciliation window. The timeout stops
+            # a stalled request from hanging the run.
+            try:
+                response = session.get(url, timeout=(10, 120))
+            except (requests.ConnectionError, requests.Timeout) as error:
+                if attempt < max_retries - 1:
+                    print(f"Wati request failed ({type(error).__name__}). Waiting {retry_wait}s before retry ({attempt + 1}/{max_retries})...")
+                    time.sleep(retry_wait)
+                    continue
+                raise
+            if response.status_code >= 500 and attempt < max_retries - 1:
+                print(f"Wati returned {response.status_code}. Waiting {retry_wait}s before retry ({attempt + 1}/{max_retries})...")
+                time.sleep(retry_wait)
+                continue
             if response.status_code == 429:
                 if attempt < max_retries - 1:
                     print(f"Rate limited (429). Waiting {retry_wait}s before retry ({attempt + 1}/{max_retries})...")

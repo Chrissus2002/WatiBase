@@ -175,9 +175,41 @@ def plan_contact_repairs(
         if snapshot.provider_contact_id:
             groups_by_provider_contact_id[snapshot.provider_contact_id].append(snapshot)
 
+    # A message for a number Wati has not linked yet creates a contact with no
+    # provider ID (source "webhook"), filed under the legacy lookup phone
+    # (521X for Mexican mobiles). Once the Wati contact gains that lookup phone,
+    # both rows claim the number and message promotion skips it as ambiguous,
+    # so merge the provider-less row into the Wati contact.
+    unlinked_by_phone: dict[str, str] = {}
+    for snapshot in contact_snapshots:
+        if snapshot.provider_contact_id:
+            continue
+        for field_name in ("phone_normalized", "wati_lookup_phone"):
+            phone = _string_or_none(snapshot.contact.get(field_name))
+            if phone is not None:
+                unlinked_by_phone.setdefault(phone, snapshot.contact_id)
+
     merges: list[MergePlan] = []
     merged_loser_ids: set[str] = set()
     survivor_ids: set[str] = set()
+    for snapshot in selected:
+        lookup_phone = snapshot.identity.wati_lookup_phone
+        unlinked_contact_id = unlinked_by_phone.get(lookup_phone) if lookup_phone else None
+        if (
+            snapshot.provider_contact_id
+            and unlinked_contact_id is not None
+            and unlinked_contact_id not in merged_loser_ids
+        ):
+            merges.append(
+                MergePlan(
+                    provider_contact_id=snapshot.provider_contact_id,
+                    survivor_contact_id=snapshot.contact_id,
+                    loser_contact_ids=(unlinked_contact_id,),
+                )
+            )
+            survivor_ids.add(snapshot.contact_id)
+            merged_loser_ids.add(unlinked_contact_id)
+
     for provider_contact_id, snapshots in groups_by_provider_contact_id.items():
         group = [snapshot for snapshot in snapshots if snapshot.contact_id in selected_ids]
         if len(group) <= 1:
@@ -460,6 +492,10 @@ def _build_contact_update_fields(
         if owner_contact_id is None or owner_contact_id == snapshot.contact_id or owner_contact_id in contacts_being_removed:
             fields["phone_normalized"] = target_phone_normalized
         else:
+            # Another Wati contact owns this number. Writing the lookup phone
+            # anyway would give two contacts the same lookup key, and message
+            # promotion skips ambiguous keys, so leave both rows for review.
+            fields.pop("wati_lookup_phone", None)
             conflicts.append(
                 {
                     "contact_id": snapshot.contact_id,

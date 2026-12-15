@@ -212,7 +212,8 @@ def test_plan_skips_phone_normalized_collision_outside_safe_duplicate_class():
     assert plan.conflicts[0]["reason"] == "phone_normalized_conflict"
     legacy_update = next(update for update in plan.contact_updates if update.contact_id == "legacy")
     assert "phone_normalized" not in legacy_update.fields
-    assert legacy_update.fields["wati_lookup_phone"] == "5215539923400"
+    # Two contacts sharing a lookup key make their messages ambiguous.
+    assert "wati_lookup_phone" not in legacy_update.fields
 
 
 class _FakeQuery:
@@ -251,10 +252,12 @@ class _FakeClient:
         return _FakeQuery(self.tables[name])
 
 
-def test_batch_run_sees_phone_owned_by_contact_outside_the_batch():
+def test_batch_run_merges_webhook_contact_that_owns_the_lookup_phone():
     # The batch re-imports "legacy". Its corrected phone already belongs to
-    # "other", which is not in the batch. Loading only the batch would plan a
-    # duplicate phone_normalized and fail the import on the unique constraint.
+    # "other", a contact a webhook created before Wati linked the number, which
+    # is not in the batch. Loading only the batch would plan a duplicate
+    # phone_normalized; leaving both rows would make the number's messages
+    # ambiguous. The webhook contact is merged into the Wati contact instead.
     contacts = [
         {**_contact("legacy", phone_normalized="525539923400", phone_raw="525539923400", wati_contact_id="wati-1"), "batch_id": "b1"},
         {**_contact("other", phone_normalized="5215539923400", phone_raw="5215539923400", wati_contact_id=None), "batch_id": "b0"},
@@ -270,5 +273,10 @@ def test_batch_run_sees_phone_owned_by_contact_outside_the_batch():
 
     summary = ContactIdentityRepair(supabase, 310131).run(batch_id="b1", dry_run=True)
 
-    assert summary["conflicts"] == 1
-    assert summary["conflict_details"][0]["reason"] == "phone_normalized_conflict"
+    assert summary["conflicts"] == 0
+    assert summary["merged_contacts"] == 1
+    plan = plan_contact_repairs(contacts, client.tables["contact_provider_keys"], {}, default_region="MX")
+    assert plan.merges[0].survivor_contact_id == "legacy"
+    assert plan.merges[0].loser_contact_ids == ("other",)
+    legacy_update = next(update for update in plan.contact_updates if update.contact_id == "legacy")
+    assert legacy_update.fields["phone_normalized"] == "5215539923400"

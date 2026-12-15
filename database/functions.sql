@@ -27,6 +27,12 @@ begin
 end;
 $$ language plpgsql immutable;
 
+-- Webhook contact lookup matches a stored modern Mexican mobile (52X) against
+-- the legacy 521X form a webhook carries. Defined here because it needs
+-- normalize_phone.
+create index if not exists idx_canonical_contacts_normalized_phone
+    on canonical.contacts (tenant_id, public.normalize_phone(phone_normalized));
+
 
 -- Promote contacts from staging.contacts_raw_data into canonical.contacts
 -- and canonical.contact_provider_keys for a given import batch.
@@ -239,6 +245,9 @@ declare
   v_contact_id uuid;
   v_contact_created boolean := false;
   v_rows_inserted integer := 0;
+  v_phone_normalized text;
+  v_event_type text;
+  v_direction text;
 begin
   select * into v_row
   from staging.messages_raw_data
@@ -251,47 +260,69 @@ begin
     );
   end if;
 
-  -- Resolve canonical contact via normalized phone
+  v_phone_normalized := public.normalize_phone(v_row.conversation_id);
+  if v_phone_normalized is null or v_phone_normalized = '' then
+    return jsonb_build_object(
+      'status', 'skipped',
+      'error', 'missing normalized phone/conversation key',
+      'staging_id', p_staging_id,
+      'tenant_id', v_row.tenant_id,
+      'wati_message_id', v_row.wati_message_id
+    );
+  end if;
+
+  v_event_type := coalesce(v_row.raw_data->>'eventType', v_row.raw_data->>'event_type', 'message');
+  v_direction := public.infer_wati_message_direction(v_row.raw_data);
+
+  -- Wati can store a Mexican mobile in its current 52X form while webhooks
+  -- carry the legacy 521X form; normalize_phone maps both to 521X. Matching
+  -- only the stored key created a second, unlinked contact for such numbers,
+  -- which later made the number's messages ambiguous. Prefer the Wati-linked
+  -- contact when both forms exist.
   select contact_id into v_contact_id
   from canonical.contacts
   where tenant_id = v_row.tenant_id
-    and coalesce(wati_lookup_phone, phone_normalized) = public.normalize_phone(v_row.conversation_id)
+    and (
+      coalesce(wati_lookup_phone, phone_normalized) = v_phone_normalized
+      or public.normalize_phone(phone_normalized) = v_phone_normalized
+    )
+  order by (wati_contact_id is not null) desc, created_at
   limit 1;
 
-  -- Auto-create a minimal contact if none exists yet.
-  -- The next 'sync contacts' run will enrich it with the full profile.
   if v_contact_id is null then
     insert into canonical.contacts (
       tenant_id,
       phone_normalized,
       phone_raw,
+      phone_raw_primary,
       wati_lookup_phone,
+      name,
       source,
       is_canonical
     )
     values (
       v_row.tenant_id,
-      public.normalize_phone(v_row.conversation_id),
+      v_phone_normalized,
       v_row.conversation_id,
-      public.normalize_phone(v_row.conversation_id),
+      v_row.conversation_id,
+      v_phone_normalized,
+      coalesce(v_row.raw_data->>'senderName', v_row.raw_data->>'name', v_row.raw_data->>'pushName'),
       'webhook',
       true
     )
     on conflict (tenant_id, phone_normalized) do nothing
     returning contact_id into v_contact_id;
 
-    -- If the insert was a no-op (race condition), fetch the existing row
     if v_contact_id is null then
       select contact_id into v_contact_id
       from canonical.contacts
       where tenant_id = v_row.tenant_id
-        and phone_normalized = public.normalize_phone(v_row.conversation_id);
+        and phone_normalized = v_phone_normalized;
     else
       v_contact_created := true;
     end if;
   end if;
 
-  -- Insert into canonical, skip on duplicate
   insert into canonical.messages (
     tenant_id,
     contact_id,
@@ -306,9 +337,15 @@ begin
     v_row.tenant_id,
     v_contact_id,
     v_row.conversation_id,
-    coalesce(v_row.raw_data->>'text', v_row.raw_data->>'body'),
-    v_row.raw_data->>'type',
-    coalesce(v_row.raw_data->>'messageType', 'text'),
+    coalesce(
+      v_row.raw_data->>'text',
+      v_row.raw_data->>'body',
+      v_row.raw_data->>'finalText',
+      v_row.raw_data->>'eventDescription',
+      v_row.raw_data->>'statusString'
+    ),
+    v_direction,
+    public.infer_wati_message_type(v_row.raw_data),
     v_row.wati_message_id,
     coalesce(
       case
@@ -338,7 +375,8 @@ begin
     'tenant_id', v_row.tenant_id,
     'contact_id', v_contact_id,
     'contact_created', v_contact_created,
-    'wati_message_id', v_row.wati_message_id
+    'wati_message_id', v_row.wati_message_id,
+    'direction', v_direction
   );
 end;
 $$ language plpgsql;
